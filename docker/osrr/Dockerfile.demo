@@ -1,0 +1,63 @@
+# BridgeTA (ICRA 2026): inference and loss checks, no training.
+#
+# Same versions as docker/Dockerfile, but with the Python 3.8 of Ubuntu 20.04 and
+# pip wheels in place of Miniconda, whose default channels now ask to accept terms
+# of service, and with the pins that the unpinned lines need today.
+#
+#   docker build -f docker/osrr/Dockerfile.demo -t bridgeta:demo .
+#   bash docker/osrr/fetch_weights.sh <weights>          # BEVFusion's public weights, 0.5 GB
+#   docker run --rm --gpus all --shm-size 2g -v <weights>:/weights:ro \
+#       -v <nuscenes-mini>:/nuscenes:ro bridgeta:demo
+#
+# <nuscenes-mini> holds maps, samples, sweeps and v1.0-mini. Without it the demo uses
+# synthetic input and skips the check on real frames (the result is then FAIL).
+FROM nvidia/cuda:11.3.1-devel-ubuntu20.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential git libgl1-mesa-glx libglib2.0-0 libopenmpi-dev \
+        openmpi-bin python3-dev python3-venv && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN python3 -m venv /opt/venv && pip install pip==24.0 wheel==0.44.0 setuptools==59.5.0
+RUN pip install --retries 10 --timeout 60 \
+        torch==1.10.1+cu113 torchvision==0.11.2+cu113 \
+        --extra-index-url https://download.pytorch.org/whl/cu113
+# The pip lines of docker/Dockerfile. mmcv-full comes as a wheel with its CUDA
+# operators, and mmcv is left out because both packages install the same module.
+RUN pip install Pillow==8.4.0 tqdm torchpack
+RUN pip install mmcv-full==1.4.0 \
+        -f https://download.openmmlab.com/mmcv/dist/cu113/torch1.10.0/index.html
+RUN pip install mmdet==2.20.0 nuscenes-devkit
+RUN pip install mpi4py==3.0.3 numba==0.48.0
+# numpy 1.24 removed np.long and np.bool, which numba 0.48 and the pipelines use.
+# thop is imported by the repository's own mmdet3d/models/utils/flops_counter.py.
+RUN pip install numpy==1.23.5 thop==0.1.1.post2209072238
+
+WORKDIR /opt/bridgeta
+COPY setup.py setup.cfg README.md ./
+COPY mmdet3d ./mmdet3d
+# heads/__init__.py imports heads/bbox, which is not in the repository, so nothing in
+# mmdet3d.models can be imported. The detection heads are not needed for segmentation.
+RUN test -d mmdet3d/models/heads/bbox || \
+    sed -i '/^from \.bbox import \*$/d' mmdet3d/models/heads/__init__.py
+# setup.py reads FORCE_CUDA when no GPU is visible, as in a docker build
+ENV FORCE_CUDA=1 MAX_JOBS=2
+RUN python setup.py develop
+
+# The original BEVFusion at the commit BridgeTA started from, as reference. Its compiled
+# operators have the same sources, so they are copied and not built again.
+ENV BEVFUSION_DIR=/opt/bevfusion
+RUN git clone https://github.com/mit-han-lab/bevfusion.git "$BEVFUSION_DIR" && \
+    git -C "$BEVFUSION_DIR" checkout --quiet 3d91980 && \
+    cd mmdet3d/ops && find . -name '*.so' -exec cp {} "$BEVFUSION_DIR/mmdet3d/ops/{}" \;
+
+COPY configs ./configs
+COPY tools ./tools
+COPY docker ./docker
+
+RUN useradd --create-home demo
+USER demo
+ENV PYTHONUNBUFFERED=1
+CMD ["bash", "docker/osrr/run_demo.sh"]
